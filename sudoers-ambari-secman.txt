@@ -1,0 +1,35 @@
+Cmnd_Alias AMBARI_SECMAN = \
+  /bin/mkdir -p /usr/local/lib/ambari-secman, \
+  /bin/mkdir -p /etc/ambari-server/conf/secman, \
+  /bin/mkdir -p /etc/systemd/system/ambari-server.service.d, \
+  /bin/chmod 0700 /etc/ambari-server/conf/secman, \
+  /bin/cp /tmp/ambari-secman/ambari-secman-prestart.sh /usr/local/lib/ambari-secman/ambari-secman-prestart.sh, \
+  /bin/cp /tmp/ambari-secman/ambari-secman-bootstrap.sh /usr/local/lib/ambari-secman/ambari-secman-bootstrap.sh, \
+  /bin/cp /tmp/ambari-secman/vault-refresh-token.sh /usr/local/lib/ambari-secman/vault-refresh-token.sh, \
+  /bin/cp /tmp/ambari-secman/vault-prepare-storage.sh /usr/local/lib/ambari-secman/vault-prepare-storage.sh, \
+  /bin/chmod 0750 /usr/local/lib/ambari-secman/ambari-secman-prestart.sh, \
+  /bin/chmod 0750 /usr/local/lib/ambari-secman/ambari-secman-bootstrap.sh, \
+  /bin/chmod 0750 /usr/local/lib/ambari-secman/vault-refresh-token.sh, \
+  /bin/chmod 0750 /usr/local/lib/ambari-secman/vault-prepare-storage.sh, \
+  /bin/cp /tmp/ambari-secman/ambari-secman-refresh.service /etc/systemd/system/ambari-secman-refresh.service, \
+  /bin/cp /tmp/ambari-secman/ambari-secman-refresh.timer /etc/systemd/system/ambari-secman-refresh.timer, \
+  /bin/cp /tmp/ambari-secman/ambari-server-secman.conf /etc/systemd/system/ambari-server.service.d/secman.conf, \
+  /bin/chmod 0644 /etc/systemd/system/ambari-secman-refresh.service, \
+  /bin/chmod 0644 /etc/systemd/system/ambari-secman-refresh.timer, \
+  /bin/chmod 0644 /etc/systemd/system/ambari-server.service.d/secman.conf, \
+  /bin/cp /tmp/ambari-secman/ambari-secman.conf /etc/ambari-server/conf/secman/ambari-secman.conf, \
+  /bin/chmod 0600 /etc/ambari-server/conf/secman/ambari-secman.conf, \
+  /bin/systemctl start ambari-secman-refresh.service, \
+  /bin/systemctl enable --now ambari-secman-refresh.timer, \
+  /bin/systemctl disable --now ambari-secman-refresh.timer, \
+  /usr/bin/test -e /var/lib/ambari-server/keys/master, \
+  /bin/rm -f /var/lib/ambari-server/keys/pass.txt, \
+  /usr/local/lib/ambari-secman/ambari-secman-bootstrap.sh --stdin, \
+  /usr/local/lib/ambari-secman/ambari-secman-prestart.sh, \
+  /bin/rm -rf /etc/systemd/system/ambari-secman-refresh.service, \
+  /bin/rm -rf /etc/systemd/system/ambari-secman-refresh.timer, \
+  /bin/rm -rf /etc/systemd/system/ambari-server.service.d/secman.conf, \
+  /bin/rm -rf /usr/local/lib/ambari-secman, \
+  /bin/rm -rf /etc/ambari-server/conf/secman, \
+  /bin/rm -rf /dev/shm/ambari-secman
+u_dc_s_sdpdeploy_ozone ALL=(root) NOPASSWD: AMBARI_SECMAN
