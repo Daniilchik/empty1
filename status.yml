@@ -1,0 +1,37 @@
+# Прогресс / сбор журналов / остановка.
+#   прогресс:  ansible-playbook -i hosts.ini status.yml
+#   журналы:   ansible-playbook -i hosts.ini status.yml --tags fetch -e journals_dir=/data1/restore-scm/journals_40h
+#   стоп:      ansible-playbook -i hosts.ini status.yml --tags stop
+- hosts: restorehosts
+  gather_facts: false
+  vars:
+    base_dir: /tmp/restore
+  tasks:
+    - ansible.builtin.set_fact:
+        idx: "{{ '%02d' | format(groups['restorehosts'].index(inventory_hostname) + 1) }}"
+      tags: [always]
+    - name: Прогресс
+      ansible.builtin.shell: |
+        cd {{ base_dir }}/host_{{ idx }} || exit 0
+        run=$(pgrep -fc "restore_direct.sh $(pwd) " || true)
+        done=$(cat log_part_* 2>/dev/null | grep -c '^\[' || true)
+        bad=$(cat log_part_* 2>/dev/null | grep -cE '\] (SKIP|FAIL|PUT-FAIL)' || true)
+        echo "host_{{ idx }} $(hostname): потоков=$run, обработано=$done/$(wc -l < list.tsv), проблем=$bad"
+      register: st
+      changed_when: false
+    - ansible.builtin.debug: { msg: "{{ st.stdout }}" }
+    - name: Найти журналы
+      ansible.builtin.find: { paths: "{{ base_dir }}/host_{{ idx }}", patterns: "restore_*.tsv" }
+      register: j
+      tags: [never, fetch]
+    - name: Забрать журналы
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ journals_dir }}/host_{{ idx }}/"
+        flat: true
+      loop: "{{ j.files }}"
+      loop_control: { label: "{{ item.path | basename }}" }
+      tags: [never, fetch]
+    - name: Остановить
+      ansible.builtin.shell: "pkill -f 'restore_direct.sh .*/host_{{ idx }} ' || true"
+      tags: [never, stop]
