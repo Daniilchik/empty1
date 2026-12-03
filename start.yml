@@ -1,0 +1,25 @@
+# Шаг 4. Запуск восстановления на хостах (потоки уходят в фон и сами остановятся через hours часов).
+# запуск: ansible-playbook -i hosts.ini start.yml -e target=ofs://<svc>/data/ci05021966-restore -e threads=10 -e hours=20
+#         волной:   ... --limit 'restorehosts[0:9]'
+- hosts: restorehosts
+  gather_facts: false
+  vars:
+    base_dir: /tmp/restore
+    threads: 10
+    hours: 20
+  tasks:
+    - ansible.builtin.set_fact:
+        idx: "{{ '%02d' | format(groups['restorehosts'].index(inventory_hostname) + 1) }}"
+    - name: Есть тикет Kerberos (свой kinit или разложенный кеш {{ base_dir }}/krb5cc)
+      ansible.builtin.shell: |
+        [ -s {{ base_dir }}/krb5cc ] && export KRB5CCNAME=FILE:{{ base_dir }}/krb5cc
+        command -v klist >/dev/null || exit 0; klist -s
+      changed_when: false
+    - name: Запуск
+      ansible.builtin.shell: |
+        [ -s {{ base_dir }}/krb5cc ] && export KRB5CCNAME=FILE:{{ base_dir }}/krb5cc
+        export SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=/tmp/ssh-%r@%h:%p -o ControlPersist=10m"
+        export WORKDIR={{ base_dir }}
+        cd {{ base_dir }}/host_{{ idx }} && {{ extra_env | default('') }} HOURS={{ hours }} bash run_list.sh {{ target }} {{ threads }}
+      register: r
+    - ansible.builtin.debug: { msg: "{{ r.stdout_lines | last }}" }

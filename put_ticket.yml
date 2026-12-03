@@ -1,0 +1,31 @@
+# Раскладывает ОДИН кеш Kerberos (полученный на координаторе) по хостам: {{ base_dir }}/krb5cc (права 600)
+# и запускает на каждом хосте продление этого кеша раз в час.
+#   получить кеш:   kinit -c FILE:/tmp/krb5cc_restore <принципал>
+#   разложить:      ansible-playbook -i hosts.ini put_ticket.yml -e ccache=/tmp/krb5cc_restore
+#   удалить потом:  ansible-playbook -i hosts.ini put_ticket.yml --tags cleanup
+- hosts: restorehosts
+  gather_facts: false
+  vars:
+    base_dir: /tmp/restore
+  tasks:
+    - name: Каталог {{ base_dir }} (только владелец)
+      ansible.builtin.file: { path: "{{ base_dir }}", state: directory, mode: "0700" }
+      tags: [put]
+    - name: Копия кеша
+      ansible.builtin.copy: { src: "{{ ccache }}", dest: "{{ base_dir }}/krb5cc", mode: "0600" }
+      tags: [put]
+    - name: Тикет работает на хосте
+      ansible.builtin.shell: "KRB5CCNAME=FILE:{{ base_dir }}/krb5cc klist -s && KRB5CCNAME=FILE:{{ base_dir }}/krb5cc klist | grep -iE 'krbtgt|renew' | head -2"
+      register: k
+      changed_when: false
+      tags: [put]
+    - ansible.builtin.debug: { msg: "{{ k.stdout_lines }}" }
+      tags: [put]
+    - name: Продление раз в час (одна копия цикла на хост)
+      ansible.builtin.shell: |
+        pgrep -f 'krb5cc_renew_loop' >/dev/null && exit 0
+        KRB5CCNAME=FILE:{{ base_dir }}/krb5cc setsid nohup bash -c 'exec -a krb5cc_renew_loop bash -c "while sleep 3600; do kinit -R; done"' >/dev/null 2>&1 &
+      tags: [put]
+    - name: Удалить кеш и остановить продление
+      ansible.builtin.shell: "pkill -f krb5cc_renew_loop; rm -f {{ base_dir }}/krb5cc"
+      tags: [never, cleanup]
