@@ -1,0 +1,2 @@
+CI04955890-lnx-hue-deploy ALL=(CI04955890-lnx-hue-test) NOPASSWD: /usr/bin/bash
+CI04955890-lnx-hue-deploy ALL=(root) NOPASSWD: sha256:7cad44978f15c25ed52b53014af4c34503630ab7517c56521f334d164d4700eb /home/CI04955890-lnx-hue-deploy/hue-deploy/ozone-svc-install-upgrade.sh
