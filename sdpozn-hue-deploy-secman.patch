@@ -1,0 +1,1544 @@
+diff --git a/jenkins/deploy-hue/Jenkinsfile b/jenkins/deploy-hue/Jenkinsfile
+index 9d63656..1186e2a 100644
+--- a/jenkins/deploy-hue/Jenkinsfile
++++ b/jenkins/deploy-hue/Jenkinsfile
+@@ -1,53 +1,136 @@
+-import com.datapipe.jenkins.vault.credentials.VaultAppRoleCredential
+-import hudson.util.Secret
++// Раскатка Hue на ВМ одной джобой:
++//   1. SecMan (scripts/hue-vault-secrets/ansible): скрипты и юниты vault-secrets у УЗ Hue, AppRole из Jenkins,
++//      linger, первая выгрузка секретов в /dev/shm/hue;
++//   2. Hue (scripts/hue/deploy-hue-vm.sh): проверка ВМ и секретов, RPM, настройка, проверка.
++echo "env.JOB_NAME=${env.JOB_NAME}"
+ 
+-nodeLabel = 'sdpozone'
++// учётки и агенты стендов — как в jenkins/deploy
++if (env.JOB_NAME.contains("_PSI")) {
++    Nexus_cred_name = 'sa-odvp00005736_AD_Path'
++    nodeLabel = 'masterLin'
++} else if (env.JOB_NAME.contains("_PROD")) {
++    Nexus_cred_name = 'sa-odvp00005740_AD_Path'
++    nodeLabel = 'masterLin'
++} else if (env.JOB_NAME.contains("_RDT")) {
++    Nexus_cred_name = 'sa-odvp00006157_AD_Path'
++    nodeLabel = 'masterLin'
++} else {
++    Nexus_cred_name = 'cab-sa-dvo11855'
++    // внутренний dev-Jenkins sigma: агент с Ansible, как у vault-secrets
++    nodeLabel = env.JOB_URL?.contains('https://sbt-jenkins.sigma.sbrf.ru/marsh/job/sdpozone') ? 'sdpozone' : 'Linux_Default'
++}
++
++node(nodeLabel) {
++    ws {
++        echo 'STAGE: Load variables'
++        checkout scm
++        funclib = load "jenkins/deploy-hue/functions.groovy"
++        pars = load "jenkins/deploy-hue/params.groovy"
++    }
++}
++properties(jobParameters)
++
++// без def: локальные переменные скрипта не видны в when { expression }
++hueActions = ['INSTALL_HUE', 'UPGRADE_HUE', 'CONFIGURE_HUE']
+ 
+ pipeline {
+     options {
++        ansiColor("xterm")
+         buildDiscarder(logRotator(artifactDaysToKeepStr: '7', artifactNumToKeepStr: '10', daysToKeepStr: '7', numToKeepStr: '10'))
+         timestamps()
++        disableConcurrentBuilds()
+     }
+     agent {
+         node {
+             label nodeLabel
+         }
+     }
+-    environment {
+-        CNS_APPROLE_CRED = credentials("hue_deploy_test_approle")
+-    }
+     stages {
+-
+-        stage('Extract AppRole') {
++        stage('Parameters') {
+             steps {
+                 script {
+-                    println "approle_id: ${env.CNS_APPROLE_CRED_USR}"
+-                    println "secret_id ${env.CNS_APPROLE_CRED_PSW}"
+-
+-                    writeFile(
+-                        file: "approle_id",
+-                        text: "approle_id: ${env.CNS_APPROLE_CRED_USR}",
+-                        encoding: "UTF-8",
+-                    )
+-                    writeFile(
+-                        file: "secret_id",
+-                        text: "secret_id ${env.CNS_APPROLE_CRED_PSW}",
+-                        encoding: "UTF-8",
+-                    )
+-
+-                    sh """
+-                        ls -l
+-                        cat approle_id
+-                        cat secret_id
+-                    """
++                    funclib.checkParams()
++                }
++            }
++        }
++        // после неё у УЗ Hue включён linger, а секреты лежат в /dev/shm/hue
++        stage('SecMan') {
++            when {
++                expression { params.ACTION == 'SECRETS_ONLY' || params.DEPLOY_SECRETS }
++            }
++            steps {
++                script {
++                    funclib.deploySecrets()
++                }
++            }
++        }
++        stage('Precheck') {
++            when {
++                expression { params.ACTION in hueActions }
++            }
++            steps {
++                script {
++                    funclib.precheck()
++                }
++            }
++        }
++        stage('Check secrets') {
++            when {
++                expression { params.ACTION in hueActions }
++            }
++            steps {
++                script {
++                    funclib.checkSecrets()
++                }
++            }
++        }
++        stage('Install RPM') {
++            when {
++                expression { params.ACTION == 'INSTALL_HUE' }
++            }
++            steps {
++                script {
++                    funclib.installRpm('install')
++                }
++            }
++        }
++        stage('Upgrade RPM') {
++            when {
++                expression { params.ACTION == 'UPGRADE_HUE' }
++            }
++            steps {
++                script {
++                    funclib.installRpm('upgrade')
++                }
++            }
++        }
++        stage('Configure') {
++            when {
++                expression { params.ACTION in hueActions }
++            }
++            steps {
++                script {
++                    funclib.configure()
++                }
++            }
++        }
++        stage('Check Hue') {
++            when {
++                expression { params.ACTION in hueActions }
++            }
++            steps {
++                script {
++                    funclib.checkHue()
+                 }
+             }
+         }
+-
+     }
+     post {
+         always {
++            script {
++                funclib.archiveSudoLog()
++            }
+             cleanWs()
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/jenkins/deploy-hue/README.md b/jenkins/deploy-hue/README.md
+new file mode 100644
+index 0000000..b445f60
+--- /dev/null
++++ b/jenkins/deploy-hue/README.md
+@@ -0,0 +1,42 @@
++# deploy-hue
++
++Одна джоба ставит Hue на ВМ целиком. По SSH ходит ТУЗ `CI04955890-lnx-hue-deploy` (кред `hue_deploy_private_key`); Hue и SecMan работают от УЗ `RUN_AS`.
++
++| Этап | Что делает | Чем |
++|---|---|---|
++| Parameters | проверка параметров, вывод `hue-vm.conf` | `functions.groovy`, `deploy-hue-vm.sh params` |
++| SecMan | скрипты и юниты vault-secrets у `RUN_AS`, AppRole из креда `hue_deploy_test_approle`, linger, первая выгрузка секретов в `/dev/shm/hue` | `scripts/hue-vault-secrets/ansible` |
++| Precheck | УЗ, linger, пакеты, java для Kyuubi | `deploy-hue-vm.sh precheck` |
++| Check secrets | файлы из `/dev/shm/hue` на месте, ключ подходит к сертификату | `deploy-hue-vm.sh secrets` |
++| Install / Upgrade RPM | `scripts/ozone-svc-install-upgrade.sh` из репозитория через sudo | `deploy-hue-vm.sh install\|upgrade` |
++| Configure | `setup-hue-vm.sh` от `RUN_AS`: конфиг, миграции, перезапуск | `deploy-hue-vm.sh configure` |
++| Check Hue | Hue отвечает и не перезапускается по кругу | `deploy-hue-vm.sh status` |
++
++`ACTION=SECRETS_ONLY` выполняет только SecMan. `DEPLOY_SECRETS` снимается, когда SecMan на ВМ уже настроен.
++
++## Секреты
++
++`GROUP_VARS` задаёт, что SecMan кладёт в `/dev/shm/hue`. Имена файлов должны совпадать с параметрами джобы:
++
++| Файл | Параметр | Откуда |
++|---|---|---|
++| `hue-ldap-bind-dn`, `hue-ldap-bind-password` | `LDAP_BIND_DN_FILE`, `LDAP_BIND_PASSWORD_FILE` | KV, тенант cns |
++| `hue-db-user`, `hue-db-password` | `DB_USER_FILE`, `DB_PASSWORD_FILE` | PG static-creds, тенант cus |
++| `hue-fullchain.crt`, `hue.key` | `SERVER_CERT`, `SERVER_KEY` | SBERCA, сертификат с именем `hue` |
++| `hue.keytab` | `HUE_KEYTAB` | SecMan не выгружает; нужен только с `KYUUBI_URL` |
++
++Имя БД — параметр `DB_NAME`, а не файл: секретом оно не является.
++
++## sudo для ТУЗа
++
++Правила SecMan — в `scripts/hue-vault-secrets/ansible/README.md`. Установке Hue нужны ещё два,
++в `/etc/sudoers.d/CI04955890-lnx-hue-deploy`:
++
++```
++# проверки, остановка и настройка Hue от УЗ Hue
++CI04955890-lnx-hue-deploy ALL=(CI04955890-lnx-hue-test) NOPASSWD: /usr/bin/bash
++# установка RPM: копия скрипта из репозитория в домашнем каталоге ТУЗа, только с sha256
++CI04955890-lnx-hue-deploy ALL=(root) NOPASSWD: sha256:<sha256 scripts/ozone-svc-install-upgrade.sh> <дом ТУЗа>/hue-deploy/ozone-svc-install-upgrade.sh
++```
++
++sha256 печатает этап Parameters. После каждой правки `ozone-svc-install-upgrade.sh` правило нужно обновить.
+diff --git a/jenkins/deploy-hue/config-deploy-hue-prom.xml b/jenkins/deploy-hue/config-deploy-hue-prom.xml
+new file mode 100644
+index 0000000..9939ee8
+--- /dev/null
++++ b/jenkins/deploy-hue/config-deploy-hue-prom.xml
+@@ -0,0 +1,53 @@
++<flow-definition plugin="workflow-job@2.40">
++    <description/>
++    <keepDependencies>false</keepDependencies>
++    <properties>
++        <hudson.plugins.buildblocker.BuildBlockerProperty plugin="build-blocker-plugin@1.7.4-SNAPSHOT">
++            <useBuildBlocker>false</useBuildBlocker>
++            <blockLevel>GLOBAL</blockLevel>
++            <scanQueueFor>DISABLED</scanQueueFor>
++            <blockingJobs/>
++        </hudson.plugins.buildblocker.BuildBlockerProperty>
++        <io.fabric8.jenkins.openshiftsync.BuildConfigProjectProperty plugin="openshift-sync@1.0.41">
++            <uid/>
++            <namespace/>
++            <name/>
++            <resourceVersion/>
++        </io.fabric8.jenkins.openshiftsync.BuildConfigProjectProperty>
++        <com.sonyericsson.rebuild.RebuildSettings plugin="rebuild@1.29">
++            <autoRebuild>false</autoRebuild>
++            <rebuildDisabled>false</rebuildDisabled>
++        </com.sonyericsson.rebuild.RebuildSettings>
++        <com.synopsys.arc.jenkinsci.plugins.jobrestrictions.jobs.JobRestrictionProperty plugin="job-restrictions@0.8"/>
++        <hudson.plugins.throttleconcurrents.ThrottleJobProperty plugin="throttle-concurrents@2.0.3">
++            <categories class="java.util.concurrent.CopyOnWriteArrayList"/>
++            <throttleEnabled>false</throttleEnabled>
++            <throttleOption>project</throttleOption>
++            <limitOneJobWithMatchingParams>false</limitOneJobWithMatchingParams>
++            <paramsToUseForLimit/>
++        </hudson.plugins.throttleconcurrents.ThrottleJobProperty>
++    </properties>
++    <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition" plugin="workflow-cps@2.84">
++        <scm class="hudson.plugins.git.GitSCM" plugin="git@4.2.2">
++            <configVersion>2</configVersion>
++            <userRemoteConfigs>
++                <hudson.plugins.git.UserRemoteConfig>
++                    <url>https://sbrf-bitbucket.ca.sbrf.ru/scm/ci15207061/ci15207061_askap853.git</url>
++                    <credentialsId>sa-odvp00005740_AD</credentialsId>
++                </hudson.plugins.git.UserRemoteConfig>
++            </userRemoteConfigs>
++            <branches>
++                <hudson.plugins.git.BranchSpec>
++                    <name>master</name>
++                </hudson.plugins.git.BranchSpec>
++            </branches>
++            <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
++            <submoduleCfg class="list"/>
++            <extensions/>
++        </scm>
++        <scriptPath>jenkins/deploy-hue/Jenkinsfile</scriptPath>
++        <lightweight>true</lightweight>
++    </definition>
++    <triggers/>
++    <disabled>false</disabled>
++</flow-definition>
+\ No newline at end of file
+diff --git a/jenkins/deploy-hue/config-deploy-hue-psi.xml b/jenkins/deploy-hue/config-deploy-hue-psi.xml
+new file mode 100644
+index 0000000..3979fb8
+--- /dev/null
++++ b/jenkins/deploy-hue/config-deploy-hue-psi.xml
+@@ -0,0 +1,53 @@
++<flow-definition plugin="workflow-job@2.40">
++    <description/>
++    <keepDependencies>false</keepDependencies>
++    <properties>
++        <hudson.plugins.buildblocker.BuildBlockerProperty plugin="build-blocker-plugin@1.7.4-SNAPSHOT">
++            <useBuildBlocker>false</useBuildBlocker>
++            <blockLevel>GLOBAL</blockLevel>
++            <scanQueueFor>DISABLED</scanQueueFor>
++            <blockingJobs/>
++        </hudson.plugins.buildblocker.BuildBlockerProperty>
++        <io.fabric8.jenkins.openshiftsync.BuildConfigProjectProperty plugin="openshift-sync@1.0.41">
++            <uid/>
++            <namespace/>
++            <name/>
++            <resourceVersion/>
++        </io.fabric8.jenkins.openshiftsync.BuildConfigProjectProperty>
++        <com.sonyericsson.rebuild.RebuildSettings plugin="rebuild@1.29">
++            <autoRebuild>false</autoRebuild>
++            <rebuildDisabled>false</rebuildDisabled>
++        </com.sonyericsson.rebuild.RebuildSettings>
++        <com.synopsys.arc.jenkinsci.plugins.jobrestrictions.jobs.JobRestrictionProperty plugin="job-restrictions@0.8"/>
++        <hudson.plugins.throttleconcurrents.ThrottleJobProperty plugin="throttle-concurrents@2.0.3">
++            <categories class="java.util.concurrent.CopyOnWriteArrayList"/>
++            <throttleEnabled>false</throttleEnabled>
++            <throttleOption>project</throttleOption>
++            <limitOneJobWithMatchingParams>false</limitOneJobWithMatchingParams>
++            <paramsToUseForLimit/>
++        </hudson.plugins.throttleconcurrents.ThrottleJobProperty>
++    </properties>
++    <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition" plugin="workflow-cps@2.84">
++        <scm class="hudson.plugins.git.GitSCM" plugin="git@4.2.2">
++            <configVersion>2</configVersion>
++            <userRemoteConfigs>
++                <hudson.plugins.git.UserRemoteConfig>
++                    <url>https://sbrf-bitbucket.ca.sbrf.ru/scm/ci15207061/ci15207061_askap853.git</url>
++                    <credentialsId>sa-odvp00005736_AD</credentialsId>
++                </hudson.plugins.git.UserRemoteConfig>
++            </userRemoteConfigs>
++            <branches>
++                <hudson.plugins.git.BranchSpec>
++                    <name>develop</name>
++                </hudson.plugins.git.BranchSpec>
++            </branches>
++            <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
++            <submoduleCfg class="list"/>
++            <extensions/>
++        </scm>
++        <scriptPath>jenkins/deploy-hue/Jenkinsfile</scriptPath>
++        <lightweight>true</lightweight>
++    </definition>
++    <triggers/>
++    <disabled>false</disabled>
++</flow-definition>
+\ No newline at end of file
+diff --git a/jenkins/deploy-hue/config-deploy-hue-rdt.xml b/jenkins/deploy-hue/config-deploy-hue-rdt.xml
+new file mode 100644
+index 0000000..7e07314
+--- /dev/null
++++ b/jenkins/deploy-hue/config-deploy-hue-rdt.xml
+@@ -0,0 +1,53 @@
++<flow-definition plugin="workflow-job@2.40">
++    <description/>
++    <keepDependencies>false</keepDependencies>
++    <properties>
++        <hudson.plugins.buildblocker.BuildBlockerProperty plugin="build-blocker-plugin@1.7.4-SNAPSHOT">
++            <useBuildBlocker>false</useBuildBlocker>
++            <blockLevel>GLOBAL</blockLevel>
++            <scanQueueFor>DISABLED</scanQueueFor>
++            <blockingJobs/>
++        </hudson.plugins.buildblocker.BuildBlockerProperty>
++        <io.fabric8.jenkins.openshiftsync.BuildConfigProjectProperty plugin="openshift-sync@1.0.41">
++            <uid/>
++            <namespace/>
++            <name/>
++            <resourceVersion/>
++        </io.fabric8.jenkins.openshiftsync.BuildConfigProjectProperty>
++        <com.sonyericsson.rebuild.RebuildSettings plugin="rebuild@1.29">
++            <autoRebuild>false</autoRebuild>
++            <rebuildDisabled>false</rebuildDisabled>
++        </com.sonyericsson.rebuild.RebuildSettings>
++        <com.synopsys.arc.jenkinsci.plugins.jobrestrictions.jobs.JobRestrictionProperty plugin="job-restrictions@0.8"/>
++        <hudson.plugins.throttleconcurrents.ThrottleJobProperty plugin="throttle-concurrents@2.0.3">
++            <categories class="java.util.concurrent.CopyOnWriteArrayList"/>
++            <throttleEnabled>false</throttleEnabled>
++            <throttleOption>project</throttleOption>
++            <limitOneJobWithMatchingParams>false</limitOneJobWithMatchingParams>
++            <paramsToUseForLimit/>
++        </hudson.plugins.throttleconcurrents.ThrottleJobProperty>
++    </properties>
++    <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition" plugin="workflow-cps@2.84">
++        <scm class="hudson.plugins.git.GitSCM" plugin="git@4.2.2">
++            <configVersion>2</configVersion>
++            <userRemoteConfigs>
++                <hudson.plugins.git.UserRemoteConfig>
++                    <url>https://sbrf-bitbucket.ca.sbrf.ru/scm/ci15207061/ci15207061_askap853.git</url>
++                    <credentialsId>sa-odvp00006157_AD</credentialsId>
++                </hudson.plugins.git.UserRemoteConfig>
++            </userRemoteConfigs>
++            <branches>
++                <hudson.plugins.git.BranchSpec>
++                    <name>master</name>
++                </hudson.plugins.git.BranchSpec>
++            </branches>
++            <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
++            <submoduleCfg class="list"/>
++            <extensions/>
++        </scm>
++        <scriptPath>jenkins/deploy-hue/Jenkinsfile</scriptPath>
++        <lightweight>true</lightweight>
++    </definition>
++    <triggers/>
++    <disabled>false</disabled>
++</flow-definition>
+\ No newline at end of file
+diff --git a/jenkins/deploy-hue/functions.groovy b/jenkins/deploy-hue/functions.groovy
+new file mode 100644
+index 0000000..68c87c6
+--- /dev/null
++++ b/jenkins/deploy-hue/functions.groovy
+@@ -0,0 +1,160 @@
++// Значения Hue — параметры джобы (params.groovy). scripts/hue/deploy-hue-vm.sh получает их через env с теми же
++// именами и собирает hue-vm.conf по jenkins/deploy-hue/hue-vm.env. В текст команды они не подставляются.
++hueKeys = ['HUE_HOST', 'RUN_AS', 'HUE_ADMINS', 'LDAP_LOGIN_GROUP', 'S3G_ENDPOINT', 'KYUUBI_URL',
++           'LDAP_URL', 'LDAP_BASE_DN', 'LDAP_USER_PATTERN', 'REALM', 'DB_HOSTS', 'DB_PORT', 'DB_NAME',
++           'S3_BYPASS_HUE_PERMISSION', 'HUE_PRINCIPAL',
++           'DB_USER_FILE', 'DB_PASSWORD_FILE', 'SERVER_CERT', 'SERVER_KEY',
++           'LDAP_BIND_DN_FILE', 'LDAP_BIND_PASSWORD_FILE', 'HUE_KEYTAB', 'DISTR_LINK']
++
++// креды Jenkins, как в джобе vault-secrets: SSH-ключ ТУЗа (CI04955890-lnx-hue-deploy) и AppRole тенанта cns
++sshCred = 'hue_deploy_private_key'
++approleCred = 'hue_deploy_test_approle'
++
++ansibleDir = 'scripts/hue-vault-secrets/ansible'
++ansibleTool = 'ansible-core2.9.14'
++
++def hueEnv() {
++    return hueKeys.collect { key -> "${key}=${params[key] == null ? '' : params[key].toString()}".toString() }
++}
++
++def hueAction() {
++    return params.ACTION in ['INSTALL_HUE', 'UPGRADE_HUE', 'CONFIGURE_HUE']
++}
++
++def secmanAction() {
++    return params.ACTION == 'SECRETS_ONLY' || params.DEPLOY_SECRETS
++}
++
++def p(String name) {
++    return (params[name] == null ? '' : params[name].toString()).trim()
++}
++
++def checkParams() {
++    echo "Stand: ${params.DEPLOY_STAND}, action: ${params.ACTION}, SecMan: ${secmanAction()}"
++    def errors = []
++    // попадают в инвентарь Ansible и в команды ssh
++    if (!(p('HUE_HOST') ==~ /[A-Za-z0-9][A-Za-z0-9.-]*/)) errors << 'HUE_HOST: FQDN ВМ'
++    if (!(p('RUN_AS') ==~ /[A-Za-z0-9_][A-Za-z0-9._-]*/)) errors << 'RUN_AS: УЗ Hue'
++    if (secmanAction()) {
++        if (!p('GROUP_VARS')) errors << 'GROUP_VARS пустой: тенанты и секреты SecMan'
++        if (p('GROUP_VARS').contains('vault_secrets_user')) errors << 'GROUP_VARS: vault_secrets_user не задаётся, это RUN_AS'
++    }
++    if (errors) {
++        error("Параметры:\n  " + errors.join('\n  '))
++    }
++    if (hueAction()) {
++        withEnv(hueEnv()) {
++            sh "set +x; bash scripts/hue/deploy-hue-vm.sh params"
++        }
++    }
++}
++
++// ---------- SecMan: роль vault_secrets ----------
++
++def sdpSegment() {
++    if (params.SEGMENT == 'outkap') {
++        return 'outkap_csp'
++    }
++    if (env.JOB_URL?.contains('https://sbt-jenkins.sigma.sbrf.ru/marsh/job/sdpozone')) {
++        return 'sigma'
++    }
++    return 'alpha'
++}
++
++def deploySecrets() {
++    def segment = sdpSegment()
++    // в group_vars/<группа>.yml лежит адрес Vault стенда
++    def group = "sdp_${segment}_${params.DEPLOY_STAND}"
++    dir(ansibleDir) {
++        writeFile(file: 'inventories/hue-deploy.yml', encoding: 'UTF-8', text: """\
++all:
++  children:
++    sdp:
++      children:
++        sdp_${segment}:
++          children:
++            ${group}:
++              children:
++                ${group}_hue:
++                  hosts:
++                    ${p('HUE_HOST')}:
++                  vars:
++                    ansible_python_interpreter: /usr/bin/python3
++""")
++        writeFile(file: "inventories/group_vars/${group}_hue.yml", encoding: 'UTF-8', text: params.GROUP_VARS)
++        echo("group_vars ${group}_hue (vault_secrets_user: ${p('RUN_AS')}):\n${params.GROUP_VARS}")
++
++        // AppRole и УЗ Hue — extra vars из файла: не в командной строке и не в логе
++        withCredentials([usernamePassword(credentialsId: approleCred, usernameVariable: 'APPROLE_ROLE_ID', passwordVariable: 'APPROLE_SECRET_ID')]) {
++            withEnv(["RUN_AS=${p('RUN_AS')}"]) {
++                sh '''#!/bin/bash
++set -eu
++umask 077
++re='^[A-Za-z0-9-]+$'
++[[ $APPROLE_ROLE_ID =~ $re && $APPROLE_SECRET_ID =~ $re ]] || { echo "hue_deploy_test_approle: role_id и secret_id — UUID" >&2; exit 1; }
++printf '{"vault_secrets_user": "%s", "vault_secrets_approle": {"cns": {"role_id": "%s", "secret_id": "%s"}}}\\n' \\
++    "$RUN_AS" "$APPROLE_ROLE_ID" "$APPROLE_SECRET_ID" > .hue-deploy-vars.json
++'''
++            }
++        }
++        try {
++            withEnv(['ANSIBLE_CALLBACKS_ENABLED=profile_tasks,sudo_commands', 'ANSIBLE_CALLBACK_WHITELIST=profile_tasks,sudo_commands',
++                     'SUDO_COMMANDS_LOG=deploy_sudo.log', 'ANSIBLE_HOST_KEY_CHECKING=False']) {
++                ansiblePlaybook(
++                    installation: ansibleTool,
++                    playbook: 'playbooks/vault-secrets.yml',
++                    inventory: 'inventories/hue-deploy.yml',
++                    limit: "${group}_hue",
++                    colorized: true,
++                    credentialsId: sshCred,
++                    extras: "--ssh-extra-args '-o IdentitiesOnly=yes -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no' -e @.hue-deploy-vars.json"
++                )
++            }
++        } finally {
++            sh 'rm -f .hue-deploy-vars.json'
++        }
++    }
++}
++
++// sudo-команды прогона Ansible: по ним сверяются правила sudoers ТУЗа
++def archiveSudoLog() {
++    if (fileExists("${ansibleDir}/deploy_sudo.log")) {
++        sh "sort ${ansibleDir}/deploy_sudo.log | uniq | { grep 'sudo ' || true; } > uniq_sudo_commands.txt"
++        archiveArtifacts artifacts: 'uniq_sudo_commands.txt'
++    }
++}
++
++// ---------- Hue: scripts/hue/deploy-hue-vm.sh ----------
++
++def hueVm(String command) {
++    withCredentials([sshUserPrivateKey(credentialsId: sshCred, keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER')]) {
++        withEnv(hueEnv()) {
++            sh "set +x; bash scripts/hue/deploy-hue-vm.sh ${command}"
++        }
++    }
++}
++
++def precheck() {
++    hueVm('precheck')
++}
++
++def checkSecrets() {
++    hueVm('secrets')
++}
++
++def installRpm(String command) {
++    echo "Chosen distr link ${params.DISTR_LINK}"
++    withCredentials([usernamePassword(credentialsId: Nexus_cred_name, usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASS')]) {
++        hueVm(command)
++    }
++}
++
++def configure() {
++    hueVm('configure')
++}
++
++def checkHue() {
++    hueVm('status')
++}
++
++return (this)
+diff --git a/jenkins/deploy-hue/hue-vm.env b/jenkins/deploy-hue/hue-vm.env
+new file mode 100644
+index 0000000..baf58d6
+--- /dev/null
++++ b/jenkins/deploy-hue/hue-vm.env
+@@ -0,0 +1,32 @@
++# hue-vm.conf for setup-hue-vm.sh. scripts/hue/deploy-hue-vm.sh replaces every @...@ with the job parameter
++# of the same name. No secret values here: *_FILE, SERVER_* and HUE_KEYTAB are files in /dev/shm on the VM,
++# written there by SecMan (the first stage of the job).
++RUN_AS="@RUN_AS@"
++
++DB_HOSTS="@DB_HOSTS@"
++DB_PORT="@DB_PORT@"
++DB_NAME="@DB_NAME@"
++DB_USER="$(cat '@DB_USER_FILE@')"
++DB_SSLMODE=verify-full
++DB_SSLROOTCERT=/etc/pki/tls/certs/ca-bundle.crt
++DB_PASSWORD_FILE="@DB_PASSWORD_FILE@"
++
++SERVER_CERT="@SERVER_CERT@"
++SERVER_KEY="@SERVER_KEY@"
++
++LDAP_URL="@LDAP_URL@"
++LDAP_CA_FILE=/etc/ipa/ca.crt
++LDAP_BASE_DN="@LDAP_BASE_DN@"
++LDAP_USER_PATTERN="@LDAP_USER_PATTERN@"
++LDAP_BIND_DN="$(cat '@LDAP_BIND_DN_FILE@')"
++LDAP_BIND_PASSWORD_FILE="@LDAP_BIND_PASSWORD_FILE@"
++LDAP_LOGIN_GROUP="@LDAP_LOGIN_GROUP@"
++HUE_ADMINS="@HUE_ADMINS@"
++
++S3G_ENDPOINT="@S3G_ENDPOINT@"
++REALM="@REALM@"
++S3_BYPASS_HUE_PERMISSION="@S3_BYPASS_HUE_PERMISSION@"
++
++KYUUBI_URL="@KYUUBI_URL@"
++HUE_PRINCIPAL="@HUE_PRINCIPAL@"
++HUE_KEYTAB="@HUE_KEYTAB@"
+diff --git a/jenkins/deploy-hue/params.groovy b/jenkins/deploy-hue/params.groovy
+new file mode 100644
+index 0000000..b2fabee
+--- /dev/null
++++ b/jenkins/deploy-hue/params.groovy
+@@ -0,0 +1,112 @@
++// Значения по стенду: подставляются в поле после выбора DEPLOY_STAND, их можно поменять руками.
++// IPA и base DN — из values/values-<стенд>.yaml.
++@NonCPS
++def standDefault(String name, String description, Map byStand) {
++    def table = byStand.collect { stand, value -> "'${stand}': '${value}'" }.join(', ')
++    return [$class: 'DynamicReferenceParameter',
++        choiceType: 'ET_FORMATTED_HTML',
++        omitValueField: true,
++        name: name,
++        description: description,
++        referencedParameters: 'DEPLOY_STAND',
++        script: [
++            $class: 'GroovyScript',
++            fallbackScript: [classpath: [], sandbox: true, script: 'return ""'],
++            script: [classpath: [], sandbox: true, script: """
++def v = ([${table}][DEPLOY_STAND] ?: '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
++return '<input name="value" class="setting-input" type="text" style="width:100%" value="' + v + '">'
++"""]
++        ]
++    ]
++}
++
++def ipaDn = [
++    dev:  'cn=accounts,dc=vm,dc=esrt,dc=cloud,dc=sbrf,dc=ru',
++    ift:  'cn=accounts,dc=qa,dc=df,dc=sbrf,dc=ru',
++    psi:  'cn=accounts,dc=df,dc=sbrf,dc=ru',
++    rdt:  'cn=accounts,dc=df,dc=sbrf,dc=ru',
++    prod: 'cn=accounts,dc=df,dc=sbrf,dc=ru'
++]
++
++// Значение GROUP_VARS по умолчанию — dev. ${SECRETS_DIR} и ${OWNER} раскрывает vault-fetch-secrets.sh на ВМ.
++// Имена файлов совпадают с путями секретов ниже: hue-fullchain.crt и hue.key — сертификат с именем hue.
++def groupVarsDev = '''\
++vault_secrets_tenants:
++  cns:
++    vault_namespace: CI04674694_CI04955890
++    secrets:
++      - "/A/CI04674694/JEN/COMMON_DEV/KV/cluster_internal_credentials|hue_ldap_bind_dn|${SECRETS_DIR}/hue-ldap-bind-dn|0640|${OWNER}"
++      - "/A/CI04674694/JEN/COMMON_DEV/KV/cluster_internal_credentials|hue_ldap_bind_pw|${SECRETS_DIR}/hue-ldap-bind-password|0640|${OWNER}"
++    certs: []
++  cus:
++    vault_namespace: CI04674694_CI11849266
++    secrets:
++      - "/PG/default/static-creds/mvp_dev-49pfy3.esrt.sber.ru_CI11849266-pg-hue|username|${SECRETS_DIR}/hue-db-user|0640|${OWNER}"
++      - "/PG/default/static-creds/mvp_dev-49pfy3.esrt.sber.ru_CI11849266-pg-hue|password|${SECRETS_DIR}/hue-db-password|0640|${OWNER}"
++    certs:
++      - "A/DROPAPP/OSH/OZONE/SBERCA/sberca-test-ext-g2|server-client_1y_DROPAPP_rsa|hue-test.a74we5tj.k8s.delta.sbrf.ru||||${SECRETS_DIR}|hue|${OWNER}"
++'''
++
++jobParameters = ([
++    parameters([
++        choice(
++            choices: ['dev', 'ift', 'psi', 'rdt', 'prod'],
++            name: 'DEPLOY_STAND',
++            description: 'Стенд: от него зависят значения IPA и realm ниже'
++        ),
++        choice(
++            choices: ['INSTALL_HUE', 'UPGRADE_HUE', 'CONFIGURE_HUE', 'SECRETS_ONLY'],
++            name: 'ACTION',
++            description: 'CONFIGURE_HUE — только конфиг и перезапуск, без RPM. SECRETS_ONLY — только SecMan, Hue не трогается'
++        ),
++        booleanParam(name: 'DEPLOY_SECRETS', defaultValue: true,
++            description: 'Сначала раскатить SecMan (vault-secrets) и выгрузить секреты в /dev/shm/hue. Снять, если SecMan на ВМ уже настроен'),
++        choice(choices: ['kap', 'outkap'], name: 'SEGMENT', description: 'Сегмент: от него зависит группа Ansible и адрес Vault'),
++        string(name: 'DISTR_LINK', defaultValue: '', description: 'Ссылка на дистрибутив Hue (INSTALL_HUE, UPGRADE_HUE)'),
++
++        // --- заполнить руками
++        string(name: 'HUE_HOST', defaultValue: '', description: 'ВМ Hue, FQDN'),
++        string(name: 'RUN_AS', defaultValue: 'CI04955890-lnx-hue-test',
++            description: 'УЗ, от которой работает Hue: владелец скриптов SecMan и файлов в /dev/shm/hue (vault_secrets_user)'),
++        string(name: 'HUE_ADMINS', defaultValue: '', description: 'Логины IPA администраторов Hue через пробел; больше никто не админ'),
++        string(name: 'LDAP_LOGIN_GROUP', defaultValue: '', description: 'Группа IPA, участники которой могут входить в Hue'),
++        string(name: 'S3G_ENDPOINT', defaultValue: '', description: 'https://<хост S3G>'),
++        string(name: 'DB_HOSTS', defaultValue: '', description: 'Узлы Pangolin клиента через запятую; Hue сам выбирает узел на запись'),
++        string(name: 'DB_NAME', defaultValue: '', description: 'Имя БД Hue в Pangolin'),
++        string(name: 'KYUUBI_URL', defaultValue: '', description: 'JDBC URL от команды Kyuubi, principal сервера с хостом, не _HOST. Пусто — без SQL-редактора'),
++
++        // --- по стенду
++        standDefault('LDAP_URL', 'Адреса IPA через пробел', [
++            dev:  'ldaps://tvlds-kap000127.delta.sbrf.ru:636 ldaps://tvlds-kap000126.delta.sbrf.ru:636',
++            ift:  'ldaps://tvlds-acc000035.qa.df.sbrf.ru:636',
++            psi:  'ldaps://iskur1.psidf.sbrf.ru:636',
++            rdt:  'ldaps://ppgos-ipapm0001.df.sbrf.ru:636',
++            prod: 'ldaps://ppgos-ipapm0001.df.sbrf.ru:636'
++        ]),
++        standDefault('LDAP_BASE_DN', 'Base DN IPA', ipaDn),
++        standDefault('LDAP_USER_PATTERN', 'DN пользователя, <username> — логин',
++            ipaDn.collectEntries { stand, dn -> [(stand): "uid=<username>,cn=users,${dn}".toString()] }),
++        standDefault('REALM', 'Kerberos realm пользователей', [
++            dev: 'VM.ESRT.CLOUD.SBRF.RU', ift: 'QA.DF.SBRF.RU', psi: 'PSIDF.SBRF.RU', rdt: 'DF.SBRF.RU', prod: 'DF.SBRF.RU'
++        ]),
++
++        // --- общие значения
++        string(name: 'DB_PORT', defaultValue: '5433', description: 'Порт Pangolin'),
++        booleanParam(name: 'S3_BYPASS_HUE_PERMISSION', defaultValue: false, description: 'S3 без проверки прав Hue; не нужен: право s3_access выдаёт setup-hue-vm.sh'),
++        string(name: 'HUE_PRINCIPAL', defaultValue: '', description: 'Principal Hue для Kyuubi. Пусто — hue/<HUE_HOST>@<REALM>'),
++
++        // --- SecMan
++        text(name: 'GROUP_VARS', defaultValue: groupVarsDev,
++            description: 'Тенанты и секреты SecMan (group_vars Ansible). vault_secrets_user не нужен — это RUN_AS. ' +
++                'Если в group_vars стенда нет vault_secrets_vault_addr (например, ift), задать его здесь'),
++
++        // --- секреты SecMan на ВМ: на всех стендах одни и те же пути, их же пишет GROUP_VARS
++        string(name: 'DB_USER_FILE', defaultValue: '/dev/shm/hue/hue-db-user', description: 'Файл с логином Pangolin'),
++        string(name: 'DB_PASSWORD_FILE', defaultValue: '/dev/shm/hue/hue-db-password', description: 'Файл с паролем Pangolin'),
++        string(name: 'SERVER_CERT', defaultValue: '/dev/shm/hue/hue-fullchain.crt', description: 'Сертификат Hue с цепочкой; он же клиентский для S3G'),
++        string(name: 'SERVER_KEY', defaultValue: '/dev/shm/hue/hue.key', description: 'Ключ сертификата Hue'),
++        string(name: 'LDAP_BIND_DN_FILE', defaultValue: '/dev/shm/hue/hue-ldap-bind-dn', description: 'Файл с bind DN служебной УЗ IPA'),
++        string(name: 'LDAP_BIND_PASSWORD_FILE', defaultValue: '/dev/shm/hue/hue-ldap-bind-password', description: 'Файл с паролем служебной УЗ IPA'),
++        string(name: 'HUE_KEYTAB', defaultValue: '/dev/shm/hue/hue.keytab', description: 'Keytab Hue для Kyuubi. SecMan его пока не выгружает: положить на ВМ отдельно')
++    ])
++])
+diff --git a/jenkins/deploy-hue/vault-secrets-deploy.Jenkinsfile b/jenkins/deploy-hue/vault-secrets-deploy.Jenkinsfile
+deleted file mode 100644
+index ca8e9be..0000000
+--- a/jenkins/deploy-hue/vault-secrets-deploy.Jenkinsfile
++++ /dev/null
+@@ -1,296 +0,0 @@
+-def sdpAnsibleTool = "ansible-core2.9.14"
+-def updateParams = false
+-
+-def hueDeployTuzPkeyCredentialsId = "hue_deploy_private_key"
+-
+-def isInternalDevJob = {
+-    env.JOB_URL.contains('https://sbt-jenkins.sigma.sbrf.ru/marsh/job/sdpozone')
+-}
+-
+-def isCommonDevIftJob = {
+-    env.JOB_URL.contains('https://sbt-jenkins.delta.sbrf.ru/datafactory/job/sdpozone/')
+-}
+-
+-def sdpSegment = {
+-    if (params.SEGMENT == "outkap") {
+-        return "outkap_csp"
+-    }
+-    if (isInternalDevJob()) {
+-        return "sigma"
+-    }
+-    return "alpha"
+-}
+-
+-def pipConfSegment = "sigma"
+-
+-def commonExtras = ""
+-def commonExtraVars = [:]
+-
+-def sdpAnsiblePlaybook = [
+-    vault_secrets: "playbooks/vault-secrets.yml",
+-]
+-
+-def getAvailableEnvForJenkins = {
+-    if (env.JOB_URL.contains('https://sbt-jenkins.sigma.sbrf.ru/marsh/job/sdpozone/')) {
+-        return [ "dev" ]
+-    }
+-    if (env.JOB_URL.contains('https://sbt-jenkins.delta.sbrf.ru/datafactory/job/sdpozone/')) {
+-        return [ "", "dev", "ift" ]
+-    }
+-    if (env.JOB_URL.contains('https://nlb-jenkins-psi.ca.sbrf.ru/global/job/sdpozone_CI04674694/')) {
+-        return [ "psi" ]
+-    }
+-    if (env.JOB_URL.contains('https://nlb-jenkins.ca.sbrf.ru/global/job/sdpozone_CI04674694/')) {
+-        return [ "prod" ]
+-    }
+-    return [ "", "dev", "ift", "psi", "prod" ]
+-}
+-
+-def getSelectedEnv = {
+-    try {
+-        params.ENVIRONMENT.trim().isEmpty()
+-            ? getAvailableEnvForJenkins().find { e -> !e.isEmpty() }
+-            : params.ENVIRONMENT.trim()
+-    } catch(NullPointerException e1) {
+-        getAvailableEnvForJenkins().find { e -> !e.isEmpty() }
+-    }
+-}
+-
+-def sdpHuerDefaultInventory = """\
+-all:
+-  children:
+-    sdp:
+-      children:
+-        sdp_${sdpSegment()}:
+-          children:
+-            sdp_${sdpSegment()}_${getSelectedEnv()}:
+-              children:
+-                sdp_${sdpSegment()}_${getSelectedEnv()}_hue:
+-                  vars:
+-                    ansible_python_interpreter: /usr/bin/python3
+-                  hosts:
+-                    tslds-ozone0053.cloud.delta.sbrf.ru:
+-                      ansible_host: 10.86.125.122
+-                  vars:
+-                    ansible_python_interpreter: /usr/bin/python3
+-    sdp_hue:
+-      hosts:
+-        tslds-ozone0053.cloud.delta.sbrf.ru:
+-"""
+-
+-def groupVarsTemplate = '''\
+-vault_secrets_user: CI04955890-lnx-hue-test
+-
+-vault_secrets_tenants:
+-  cns:
+-    vault_namespace: CI04674694_CI04955890
+-    secrets:
+-      - "/A/CI04674694/JEN/COMMON_DEV/KV/cluster_internal_credentials|hue_ldap_bind_dn|${SECRETS_DIR}/hue-ldap-bind-dn|0640|${OWNER}"
+-      - "/A/CI04674694/JEN/COMMON_DEV/KV/cluster_internal_credentials|hue_ldap_bind_pw|${SECRETS_DIR}/hue-ldap-bind-password|0640|${OWNER}"
+-    certs: []
+-  cus:
+-    vault_namespace: CI04674694_CI11849266
+-    secrets:
+-      - "/PG/default/static-creds/mvp_dev-49pfy3.esrt.sber.ru_CI11849266-pg-hue|username|${SECRETS_DIR}/hue-db-user|0640|${OWNER}"
+-      - "/PG/default/static-creds/mvp_dev-49pfy3.esrt.sber.ru_CI11849266-pg-hue|password|${SECRETS_DIR}/hue-db-password|0640|${OWNER}"
+-    certs:
+-      - "A/DROPAPP/OSH/OZONE/SBERCA/sberca-test-ext-g2|server-client_1y_DROPAPP_rsa|hue-test.a74we5tj.k8s.delta.sbrf.ru||||${SECRETS_DIR}|hue|${OWNER}"
+-'''
+-
+-def getJobParams = {
+-    def commonParams = [
+-        booleanParam(
+-            name: "UPDATE_PARAMS",
+-            defaultValue: false,
+-            description: "Run job for only update job parameters without any payload"
+-        ),
+-        extendedChoice(
+-                name: "SEGMENT",
+-                type: 'PT_SINGLE_SELECT',
+-                value: 'kap,outkap',
+-                description: '',
+-                defaultValue: 'kap'
+-        ),
+-        choice(
+-            name: "ENVIRONMENT",
+-            choices: getAvailableEnvForJenkins(),
+-            description: "Environment to deploy in"
+-        ),
+-        text(
+-            name: "HUE_INVENTORY",
+-            defaultValue: sdpHuerDefaultInventory,
+-            description: "Ansible inventory"
+-        ),
+-        separator(
+-            name: "DEPLOY_PROPERTIES",
+-            sectionHeader: "Deploy Properties",
+-	    	separatorStyle: "border-width: 0",
+-	    	sectionHeaderStyle: """
+-	    		background-color: #7ea6d3;
+-	    		text-align: center;
+-	    		padding: 4px;
+-	    		color: #343434;
+-	    		font-size: 22px;
+-	    		font-weight: normal;
+-	    		text-transform: uppercase;
+-	    		font-family: 'Orienta', sans-serif;
+-	    		letter-spacing: 1px;
+-	    		font-style: italic;
+-	    	"""
+-	    ),
+-        text(
+-            name: "GROUP_VARS",
+-            defaultValue: groupVarsTemplate,
+-            description: "Group vars to deploy"
+-        ),
+-        choice(
+-            name: "DEPLOY_TECHNICAL_ACCOUNT",
+-            choices: ['hue_deploy_private_key'],
+-            description: "Select TUZ to deploy from"
+-        )
+-    ]
+-
+-    return commonParams
+-}
+-
+-
+-properties([
+-  parameters(
+-    getJobParams()
+-  )
+-])
+-pipeline {
+-    agent { node { label "${isInternalDevJob()?'sdpozone':'masterLin'}" } }
+-    options {
+-        ansiColor("xterm")
+-        buildDiscarder logRotator(
+-            artifactDaysToKeepStr: "7",
+-            artifactNumToKeepStr: "10",
+-            daysToKeepStr: "7",
+-            numToKeepStr: "50"
+-        )
+-        durabilityHint "PERFORMANCE_OPTIMIZED"
+-        skipStagesAfterUnstable()
+-        timestamps()
+-    }
+-    environment {
+-        CNS_APPROLE_CRED = credentials("hue_deploy_test_approle")
+-        ANSIBLE_VERBOSITY = 1
+-        ANSIBLE_DIFF_ALWAYS = true
+-        ANSIBLE_HOST_KEY_CHECKING = "False"
+-    }
+-    stages {
+-        stage("Update Params") {
+-            when {
+-                anyOf {
+-                    equals expected: true, actual: params.UPDATE_PARAMS
+-                    equals expected: 1, actual: currentBuild.number
+-                    triggeredBy 'BranchEventCause'
+-                }
+-            }
+-            steps {
+-                script {
+-                    // https://javadoc.jenkins-ci.org/hudson/model/Result.html
+-                    currentBuild.result = 'NOT_BUILT'
+-                    def message = "This is fresh start. Run again with params."
+-                    println """
+-                        ${'*' * message.size()}
+-                        ${message}
+-                        ${'*' * message.size()}
+-                    """
+-                    updateParams = true
+-                }
+-                sh "ansible --version"
+-            }
+-        }
+-        stage("Preflight") {
+-            when { equals expected: false, actual: updateParams }
+-            steps {
+-                script {
+-                    def clusterDeployVars
+-                    clusterDeployVars = params.GROUP_VARS
+-
+-                    dir('scripts/hue-vault-secrets/ansible') {
+-                        writeFile(
+-                            file: "inventories/sdp_${sdpSegment()}_${params.ENVIRONMENT}_hue.yml",
+-                            text: "${params.HUE_INVENTORY}",
+-                            encoding: "UTF-8",
+-                        )
+-                        writeFile(
+-                            file: "inventories/group_vars/sdp_${sdpSegment()}_${params.ENVIRONMENT}_hue.yml",
+-                            text: clusterDeployVars,
+-                            encoding: "UTF-8",
+-                        )
+-
+-                        writeFile file: ".vault-creds-cns.yml", text: """\
+-vault_secrets_approle:
+-    cns:
+-        role_id: '${env.CNS_APPROLE_CRED_USR}'
+-        secret_id: '${env.CNS_APPROLE_CRED_PSW}'
+-                        """
+-
+-                        sh "cat .vault-creds-cns.yml"
+-                    }
+-
+-                    commonExtras = """
+-                        --ssh-extra-args '-o IdentitiesOnly=yes -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no'
+-                        -i inventories/sdp_${sdpSegment()}_${params.ENVIRONMENT}.yml
+-                        -i inventories/sdp_${sdpSegment()}_${params.ENVIRONMENT}_hue.yml
+-                    """.trim()
+-
+-                    echo('*'.multiply(80))
+-                    echo("Generated group vars:\n${clusterDeployVars}")
+-                    echo('*'.multiply(80))
+-                }
+-            }
+-        }
+-        stage("Deploy") {
+-            when {
+-                allOf {
+-                    equals expected: false, actual: updateParams
+-                }
+-            }
+-            steps {
+-                script {
+-                    dir('scripts/hue-vault-secrets/ansible') {
+-                        withEnv(["ANSIBLE_CALLBACK_WHITELIST=sudo_commands", "SUDO_COMMANDS_LOG=deploy_sudo.log"]) {
+-                            ansiblePlaybook(
+-                                installation: "${sdpAnsibleTool}",
+-                                limit: "sdp_${sdpSegment()}_${params.ENVIRONMENT}_hue",
+-                                playbook: "${sdpAnsiblePlaybook.vault_secrets}",
+-                                colorized: true,
+-                                credentialsId: params.DEPLOY_TECHNICAL_ACCOUNT,
+-                                extras: commonExtras + " -e @.vault-creds-cns.yml"
+-                            )
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-    }
+-    post {
+-        always {
+-            script {
+-                // set the result before the end of pipeline, so the email system can detect the changes
+-                // https://baptiste-wicht.com/posts/2017/06/jenkins-tip-send-notifications-fixed-builds-declarative-pipeline.html
+-                if (currentBuild.currentResult) {
+-                    currentBuild.result = currentBuild.currentResult
+-                }
+-                if (isInternalDevJob()) {
+-                    def sudoLogs = "";
+-                    if (fileExists("deploy_sudo.log")) sudoLogs+=" deploy_sudo.log"
+-                    if (!sudoLogs.isEmpty()) {
+-                        sh "sort ${sudoLogs} | uniq | { grep 'sudo ' || true; } > uniq_sudo_commands.txt"
+-                        archiveArtifacts artifacts: 'uniq_sudo_commands.txt'
+-                    }
+-                }
+-            }
+-            step([
+-                $class: "Mailer",
+-                notifyEveryUnstableBuild: true,
+-                recipients: emailextrecipients([culprits(), developers(), requestor()])
+-            ])
+-            cleanWs()
+-        }
+-    }
+-}
+diff --git a/scripts/hue-vault-secrets/ansible/README.md b/scripts/hue-vault-secrets/ansible/README.md
+index 8996385..59a1f73 100644
+--- a/scripts/hue-vault-secrets/ansible/README.md
++++ b/scripts/hue-vault-secrets/ansible/README.md
+@@ -151,6 +151,7 @@ u_dc_s_sdpdeploy ALL=(<owner>) NOPASSWD: SETENV: /usr/bin/env XDG_RUNTIME_DIR=/r
+ u_dc_s_sdpdeploy ALL=(<owner>) NOPASSWD: SETENV: /usr/bin/env XDG_RUNTIME_DIR=/run/user/<uid> /bin/systemctl --user start vault-refresh-token-cns.service
+ u_dc_s_sdpdeploy ALL=(<owner>) NOPASSWD: SETENV: /usr/bin/env XDG_RUNTIME_DIR=/run/user/<uid> /bin/systemctl --user enable --now vault-refresh-token-cns.timer
+ u_dc_s_sdpdeploy ALL=(<owner>) NOPASSWD: SETENV: /usr/bin/env XDG_RUNTIME_DIR=/run/user/<uid> /bin/systemctl --user enable vault-fetch-all-secrets.service
++u_dc_s_sdpdeploy ALL=(<owner>) NOPASSWD: SETENV: /usr/bin/env XDG_RUNTIME_DIR=/run/user/<uid> /bin/systemctl --user start vault-fetch-all-secrets.service
+ ```
+ 
+ `install -m` ставит файлы только с теми режимами, что в правилах (`0750`
+diff --git a/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/approle.yml b/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/approle.yml
+index e5cd7d5..39c6454 100644
+--- a/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/approle.yml
++++ b/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/approle.yml
+@@ -67,7 +67,8 @@
+     force: true
+   loop: "{{ vault_tenants }}"
+   when: item in vault_secrets_approle_tenants
+-  no_log: false
++  # content попадает в вывод задачи и в diff
++  no_log: true
+ 
+ - name: Запись role_id
+   ansible.builtin.command:
+@@ -122,7 +123,8 @@
+     force: true
+   loop: "{{ vault_tenants }}"
+   when: item in vault_secrets_approle_tenants
+-  no_log: false
++  # content попадает в вывод задачи и в diff
++  no_log: true
+ 
+ - name: Запись secret_id по цели симлинка
+   ansible.builtin.command:
+diff --git a/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/main.yml b/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/main.yml
+index 6539ef9..1938614 100644
+--- a/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/main.yml
++++ b/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/main.yml
+@@ -65,12 +65,6 @@
+ # AppRole-креды можно передать отдельной переменной vault_secrets_approle
+ # ({"<tenant>": {"role_id": ..., "secret_id": ...}}). combine(recursive=True)
+ # домешивает их в vault_secrets_tenants, не затирая namespace/secrets/certs.
+-- name: Дебаг AppRole-кредов
+-  when: vault_secrets_debug | bool
+-  ansible.builtin.debug:
+-    var: vault_secrets_approle
+-    verbosity: 0
+-
+ - name: Слияние AppRole-кредов в параметры тенантов
+   ansible.builtin.set_fact:
+     vault_secrets_tenants: >-
+@@ -78,7 +72,8 @@
+          | combine({item: {'approle': vault_secrets_approle[item]}}, recursive=True) }}
+   loop: "{{ vault_secrets_approle.keys() | list }}"
+   when: item in vault_secrets_tenants
+-  no_log: false
++  # в результате set_fact — role_id и secret_id
++  no_log: true
+ 
+ - name: Создание каталогов развёртывания
+   ansible.builtin.include_tasks: dirs.yml
+diff --git a/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/systemd.yml b/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/systemd.yml
+index 2abb449..42e365a 100644
+--- a/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/systemd.yml
++++ b/scripts/hue-vault-secrets/ansible/roles/vault_secrets/tasks/systemd.yml
+@@ -111,3 +111,12 @@
+     argv: "{{ vault_secrets_systemctl_argv + ['enable', 'vault-fetch-all-secrets.service'] }}"
+   when: vault_tenants | length > 1
+   changed_when: true
++
++# Первая выгрузка секретов сейчас, а не при следующей загрузке ВМ: следующий шаг
++# джобы jenkins/deploy-hue настраивает Hue по файлам из SECRETS_DIR. oneshot —
++# start ждёт конца выгрузки и падает, если она не удалась.
++- name: Выгрузка секретов
++  ansible.builtin.command:
++    argv: "{{ vault_secrets_systemctl_argv + ['start', 'vault-fetch-all-secrets.service'] }}"
++  when: vault_tenants | length > 1
++  changed_when: true
+diff --git a/scripts/hue/deploy-hue-vm.sh b/scripts/hue/deploy-hue-vm.sh
+new file mode 100755
+index 0000000..05906f8
+--- /dev/null
++++ b/scripts/hue/deploy-hue-vm.sh
+@@ -0,0 +1,203 @@
++#!/usr/bin/env bash
++#
++# Раскатка Hue на ВМ по SSH. Запускается на агенте Jenkins (jenkins/deploy-hue), можно и вручную.
++#   deploy-hue-vm.sh params|precheck|secrets|install|upgrade|configure|status
++#
++# Значения Hue приходят в переменных окружения — параметрах джобы с теми же именами (см. KEYS).
++# Из них по jenkins/deploy-hue/hue-vm.env собирается hue-vm.conf для setup-hue-vm.sh. Секретов в нём нет,
++# только пути к файлам в /dev/shm, которые выгружает SecMan (scripts/hue-vault-secrets, первый этап джобы). Команда params проверяет значения и печатает конфиг, не подключаясь к ВМ.
++#
++# RPM ставит scripts/ozone-svc-install-upgrade.sh из этого же репозитория: перед запуском он копируется на ВМ
++# в ~<SSH-пользователь>/hue-deploy/ и запускается через sudo. Правило sudo — с sha256 скрипта (см. push_svc_script).
++# Логин и пароль Nexus он читает из stdin. Настройка (setup-hue-vm.sh) идёт от УЗ Hue — RUN_AS.
++#
++# Кроме KEYS, через env:
++#   SSH_USER                 (обяз., кроме params) под кем заходить
++#   SSH_KEY                  файл ключа (по умолчанию ключи ssh)
++#   DISTR_LINK               ссылка на дистрибутив в Nexus (install, upgrade)
++#   NEXUS_USER, NEXUS_PASS   (install, upgrade)
++set -euo pipefail
++
++HERE=$(cd "$(dirname "$0")" && pwd)
++ROOT=$(cd "$HERE/../.." && pwd)
++TEMPLATE=$ROOT/jenkins/deploy-hue/hue-vm.env
++SVC_SRC=$ROOT/scripts/ozone-svc-install-upgrade.sh
++SVC_REL=hue-deploy/ozone-svc-install-upgrade.sh          # куда класть скрипт на ВМ, от домашнего каталога SSH-пользователя
++die()  { echo "deploy-hue-vm: $*" >&2; exit 1; }
++step() { echo "### $*"; }
++rel()  { echo "${1#"$ROOT"/}"; }
++sha256() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
++
++CMD=${1:-}
++case $CMD in params|precheck|secrets|install|upgrade|configure|status) ;; *) die "неизвестная команда '$CMD'" ;; esac
++
++# ---------- значения Hue ----------
++KEYS="HUE_HOST RUN_AS HUE_ADMINS LDAP_LOGIN_GROUP S3G_ENDPOINT KYUUBI_URL LDAP_URL LDAP_BASE_DN LDAP_USER_PATTERN REALM
++      DB_HOSTS DB_PORT DB_NAME S3_BYPASS_HUE_PERMISSION HUE_PRINCIPAL DB_USER_FILE DB_PASSWORD_FILE SERVER_CERT SERVER_KEY
++      LDAP_BIND_DN_FILE LDAP_BIND_PASSWORD_FILE HUE_KEYTAB"
++SHM_KEYS=" DB_USER_FILE DB_PASSWORD_FILE SERVER_CERT SERVER_KEY LDAP_BIND_DN_FILE LDAP_BIND_PASSWORD_FILE "
++re_host='^[A-Za-z0-9][A-Za-z0-9.-]*$' re_user='^[A-Za-z0-9_][A-Za-z0-9._-]*$' re_path='^/[A-Za-z0-9._/-]+$'
++re_url='^https://[A-Za-z0-9.-]+/repository/[A-Za-z0-9._/-]+hue-distrib\.tar\.gz$'
++ERRORS=()
++val() { eval "printf %s \"\${$1:-}\""; }
++
++# пробелы по краям — следы копирования в поле джобы
++for k in $KEYS; do v=$(val "$k"); v=${v#"${v%%[![:space:]]*}"}; v=${v%"${v##*[![:space:]]}"}; printf -v "$k" '%s' "$v"; done
++if [[ -n $KYUUBI_URL && -z $HUE_PRINCIPAL && -n $HUE_HOST && -n $REALM ]]; then HUE_PRINCIPAL=hue/$HUE_HOST@$REALM; fi
++
++check_values() {
++  local k v need
++  for k in $KEYS; do
++    v=$(val "$k")
++    need=1
++    [[ $k == KYUUBI_URL ]] && need=0
++    [[ $k == HUE_PRINCIPAL || $k == HUE_KEYTAB ]] && [[ -z $KYUUBI_URL ]] && need=0
++    if [[ -z $v ]]; then ((need == 0)) || ERRORS+=("$k пустой"); continue; fi
++    # значения попадают в конфиг, который выполняется на ВМ
++    if [[ $v == *[\"\'\$\`\\]* || $v == *$'\n'* ]]; then ERRORS+=("$k: нельзя символы \" ' \$ \` \\ и перевод строки"); continue; fi
++    if [[ $SHM_KEYS == *" $k "* && ! $v =~ ^/dev/shm/[A-Za-z0-9._/-]+$ ]]; then ERRORS+=("$k: нужен полный путь в /dev/shm"); fi
++  done
++  [[ -z $HUE_HOST || $HUE_HOST =~ $re_host ]] || ERRORS+=("HUE_HOST: недопустимые символы")
++  [[ -z $RUN_AS || $RUN_AS =~ $re_user ]] || ERRORS+=("RUN_AS: недопустимые символы")
++  [[ -z $DB_PORT || $DB_PORT =~ ^[0-9]+$ ]] || ERRORS+=("DB_PORT: нужно число")
++  [[ -z $S3G_ENDPOINT || $S3G_ENDPOINT == https://* ]] || ERRORS+=("S3G_ENDPOINT: нужен https://")
++  [[ -z $S3_BYPASS_HUE_PERMISSION || $S3_BYPASS_HUE_PERMISSION =~ ^(true|false)$ ]] || ERRORS+=("S3_BYPASS_HUE_PERMISSION: true или false")
++  [[ -z $LDAP_URL || $LDAP_URL =~ ^(ldaps?://[^[:space:]]+[[:space:]]*)+$ ]] || ERRORS+=("LDAP_URL: адреса ldaps://<хост>:636 через пробел")
++  [[ -z $LDAP_USER_PATTERN || $LDAP_USER_PATTERN == *"<username>"* ]] || ERRORS+=("LDAP_USER_PATTERN: нужен <username>")
++  [[ -z $HUE_KEYTAB || $HUE_KEYTAB =~ $re_path ]] || ERRORS+=("HUE_KEYTAB: нужен абсолютный путь")
++  if [[ -n $KYUUBI_URL ]] && [[ $KYUUBI_URL != jdbc:hive2://*principal=* || $KYUUBI_URL == *_HOST* ]]; then
++    ERRORS+=("KYUUBI_URL: нужен jdbc:hive2://...;principal=<сервис>/<хост>@<realm>, без _HOST")
++  fi
++  [[ -f $SVC_SRC ]] || ERRORS+=("нет $(rel "$SVC_SRC") в репозитории")
++}
++
++# hue-vm.conf из шаблона: @КЛЮЧ@ -> значение параметра
++render_conf() {
++  local line k out=$1
++  : >"$out"
++  while IFS= read -r line || [[ -n $line ]]; do
++    for k in $KEYS; do
++      [[ $line == *"@$k@"* ]] || continue
++      line=${line//"@$k@"/"$(val "$k")"}
++    done
++    printf '%s\n' "$line" >>"$out"
++  done <"$TEMPLATE"
++  ! grep -qE '@[A-Z0-9_]+@' "$out" || die "в шаблоне остались незаменённые @...@: $(grep -oE '@[A-Z0-9_]+@' "$out" | sort -u | tr '\n' ' ')"
++  bash -n "$out" || die "собранный hue-vm.conf с ошибкой синтаксиса"
++}
++
++check_values
++WORK=$(mktemp -d)
++RDIR=""
++cleanup() { if [[ -n $RDIR ]]; then vm "rm -rf $RDIR" </dev/null || true; fi; rm -rf "$WORK"; }
++trap cleanup EXIT
++CONF=$WORK/hue-vm.conf
++
++if [[ $CMD == params ]]; then
++  step "Параметры"
++  for k in $KEYS; do printf '  %-24s %s\n' "$k" "$(val "$k")"; done
++  if [[ -f $SVC_SRC ]]; then
++    echo "  скрипт RPM: $(rel "$SVC_SRC"), sha256 $(sha256 <"$SVC_SRC"), на ВМ: ~${SSH_USER:-<SSH-пользователь>}/$SVC_REL"
++  fi
++  if ((${#ERRORS[@]})); then printf '  FAIL %s\n' "${ERRORS[@]}"; die "параметры не заполнены"; fi
++  render_conf "$CONF"
++  step "hue-vm.conf"
++  sed 's/^/  /' "$CONF"
++  exit 0
++fi
++((${#ERRORS[@]} == 0)) || { printf '  FAIL %s\n' "${ERRORS[@]}"; die "параметры не заполнены"; }
++render_conf "$CONF"
++KYUUBI=0; if [[ -n $KYUUBI_URL ]]; then KYUUBI=1; fi
++
++[[ ${SSH_USER:-} =~ $re_user ]] || die "SSH_USER не задан или с недопустимыми символами"
++case $CMD in install|upgrade)
++  [[ ${DISTR_LINK:-} =~ $re_url ]] || die "DISTR_LINK: нужна ссылка https://.../CI15207061-<версия>hue-distrib.tar.gz"
++  [[ -n ${NEXUS_USER:-} && -n ${NEXUS_PASS:-} ]] || die "нет NEXUS_USER или NEXUS_PASS" ;;
++esac
++
++# Ключ ВМ запоминается при первом подключении (known_hosts агента) и дальше сверяется.
++# Старый OpenSSH (до 7.6) accept-new не знает — тогда без проверки ключа.
++HOSTKEY=accept-new
++if ! ssh -G -o StrictHostKeyChecking=accept-new localhost >/dev/null 2>&1; then
++  HOSTKEY=no; echo "  WARN ssh агента не умеет StrictHostKeyChecking=accept-new: ключ ВМ не проверяется"
++fi
++SSH=(ssh -T -o BatchMode=yes -o "StrictHostKeyChecking=$HOSTKEY" -o ConnectTimeout=15 -o ServerAliveInterval=30)
++if [[ -n ${SSH_KEY:-} ]]; then SSH+=(-i "$SSH_KEY" -o IdentitiesOnly=yes); fi
++vm() { "${SSH[@]}" "$SSH_USER@$HUE_HOST" "$@"; }
++
++RDIR=$(vm 'mktemp -d /tmp/hue-deploy.XXXXXXXX' </dev/null) || die "нет доступа по SSH: $SSH_USER@$HUE_HOST"
++[[ $RDIR =~ ^/tmp/hue-deploy\.[A-Za-z0-9]+$ ]] || { RDIR=""; die "неожиданный ответ ВМ на mktemp"; }
++for f in "$HERE/hue-vm-remote.sh" "$HERE/setup-hue-vm.sh"; do vm "cat > $RDIR/${f##*/}" <"$f"; done
++vm "cat > $RDIR/hue-vm.conf && chmod -R a+rX $RDIR" <"$CONF"
++
++# команда от УЗ Hue: сразу, если зашли под ней, иначе через sudo
++as_hue() {
++  if [[ $SSH_USER == "$RUN_AS" ]]; then vm "/usr/bin/bash $*" </dev/null
++  else vm "cd / && sudo -n -u $RUN_AS -H /usr/bin/bash $*" </dev/null; fi
++}
++remote() { local c=$1; shift; as_hue "$RDIR/hue-vm-remote.sh" "$c" "$@"; }
++
++# ozone-svc-install-upgrade.sh из репозитория кладём на ВМ в ~/hue-deploy/, на этот путь согласован sudo.
++# Файл принадлежит SSH-пользователю, поэтому правило sudo должно быть с sha256: иначе подменённая копия идёт от root.
++push_svc_script() {
++  local sum got home
++  ! grep -q $'\r' "$SVC_SRC" || die "$(rel "$SVC_SRC") с переводами строк Windows (CRLF)"
++  sum=$(sha256 <"$SVC_SRC")
++  echo "  sha256 $(rel "$SVC_SRC"): $sum"
++  home=$(vm 'printf %s "$HOME"' </dev/null)
++  SVC_SCRIPT=$home/$SVC_REL
++  [[ $SVC_SCRIPT =~ $re_path ]] || die "неожиданный домашний каталог $SSH_USER на ВМ: $home"
++  vm "mkdir -p \$(dirname $SVC_SCRIPT) && cat > $SVC_SCRIPT.new && chmod 755 $SVC_SCRIPT.new && mv -f $SVC_SCRIPT.new $SVC_SCRIPT" <"$SVC_SRC" \
++    || die "не удалось положить скрипт в $SVC_SCRIPT на ВМ"
++  got=$(vm "sha256sum $SVC_SCRIPT" </dev/null | cut -d' ' -f1)
++  [[ $got == "$sum" ]] || die "копия $SVC_SCRIPT на ВМ отличается от репозитория"
++  echo "  OK   скрипт на ВМ: $SVC_SCRIPT"
++  vm "sudo -n -l $SVC_SCRIPT $*" </dev/null >/dev/null 2>&1 \
++    || die "sudo не разрешает $SSH_USER: $SVC_SCRIPT $*. Нужно правило: $SSH_USER ALL=(root) NOPASSWD: sha256:$sum $SVC_SCRIPT"
++  if vm "sudo -n -l" </dev/null 2>/dev/null | grep -F "$SVC_SCRIPT" | grep -q "sha256:$sum"; then
++    echo "  OK   sudo на $SVC_SCRIPT с sha256"
++  else
++    echo "  WARN правило sudo на $SVC_SCRIPT без sha256:$sum: кто может писать в этот файл, тот получает root"
++  fi
++}
++
++# скачается ли дистрибутив с ВМ: upgrade сначала удаляет старый RPM
++check_artifact() {
++  local cred="$NEXUS_USER:$NEXUS_PASS"
++  cred=${cred//\\/\\\\}; cred=${cred//\"/\\\"}
++  printf 'user = "%s"\n' "$cred" | vm "curl -sSfI -K - --max-time 60 -o /dev/null $DISTR_LINK" || die "с ВМ недоступен $DISTR_LINK"
++  echo "  OK   дистрибутив доступен с ВМ"
++}
++
++case $CMD in
++  precheck)
++    step "Проверка ВМ"
++    vm "/usr/bin/bash $RDIR/hue-vm-remote.sh precheck $RUN_AS $KYUUBI" </dev/null || die "ВМ не готова"
++    as_hue -c true || die "sudo не разрешает $SSH_USER запускать /usr/bin/bash от $RUN_AS"
++    echo "  OK   команды от $RUN_AS"
++    ;;
++  secrets)
++    step "Проверка конфига и секретов"
++    remote secrets "$RDIR/hue-vm.conf" || die "конфиг или секреты не готовы"
++    ;;
++  install|upgrade)
++    step "RPM: $CMD"
++    # не останавливаем работающий Hue ради install, который упадёт
++    if [[ $CMD == install ]] && vm "rpm -q hue-standalone" </dev/null; then die "пакет уже установлен, нужен upgrade"; fi
++    push_svc_script "$CMD" "$DISTR_LINK"
++    check_artifact
++    remote stop || die "Hue не остановлен"
++    # порядок строк — как в prompt_credentials
++    printf '%s\n' "$NEXUS_USER" "$NEXUS_PASS" "$RUN_AS" | vm "cd / && sudo -n $SVC_SCRIPT $CMD $DISTR_LINK" || die "$SVC_SCRIPT $CMD завершился с ошибкой"
++    vm "rpm -q hue-standalone" </dev/null || die "после $CMD пакет hue-standalone не установлен"
++    ;;
++  configure)
++    step "Настройка и запуск"
++    remote secrets "$RDIR/hue-vm.conf" || die "конфиг или секреты не готовы"
++    as_hue "$RDIR/setup-hue-vm.sh" "$RDIR/hue-vm.conf" || die "setup-hue-vm.sh завершился с ошибкой"
++    ;;
++  status)
++    step "Проверка Hue"
++    remote status || die "Hue не работает"
++    ;;
++esac
+diff --git a/scripts/hue/hue-vm-remote.sh b/scripts/hue/hue-vm-remote.sh
+new file mode 100755
+index 0000000..28b0fd6
+--- /dev/null
++++ b/scripts/hue/hue-vm-remote.sh
+@@ -0,0 +1,86 @@
++#!/usr/bin/env bash
++#
++# Выполняется на ВМ Hue, копирует и запускает его deploy-hue-vm.sh. Значения секретов не печатает.
++#   hue-vm-remote.sh precheck УЗ 0|1      от SSH-пользователя: готова ли ВМ (1 = нужна Java для Kyuubi)
++#   hue-vm-remote.sh secrets  КОНФИГ      от УЗ Hue: конфиг заполнен, файлы секретов на месте
++#   hue-vm-remote.sh stop                 от УЗ Hue: остановить сервис (брокер S3 отзывает выданные ключи)
++#   hue-vm-remote.sh status               от УЗ Hue: дождаться, что Hue отвечает
++set -uo pipefail
++ERR=0
++ok()  { echo "  OK   $*"; }
++bad() { echo "  FAIL $*"; ERR=1; }
++XDG_RUNTIME_DIR=/run/user/$(id -u); export XDG_RUNTIME_DIR
++URL=https://localhost:8888/desktop/debug/is_alive
++
++precheck() {
++  local acc=$1 kyuubi=$2 p
++  . /etc/os-release
++  echo "ВМ $(hostname -f 2>/dev/null || hostname), ${PRETTY_NAME:-?}"
++  if id "$acc" >/dev/null 2>&1; then ok "УЗ $acc"; else bad "нет УЗ $acc"; return; fi
++  # ozone-svc-install-upgrade.sh делает chown УЗ:УЗ
++  if getent group "$acc" >/dev/null; then ok "группа $acc"; else bad "нет группы $acc: chown в ozone-svc-install-upgrade.sh упадёт"; fi
++  if [ -d "$(getent passwd "$acc" | cut -d: -f6)" ]; then ok "домашний каталог"; else bad "нет домашнего каталога $acc"; fi
++  if [ -e "/var/lib/systemd/linger/$acc" ]; then ok "linger"; else bad "linger выключен: от root loginctl enable-linger $acc"; fi
++  # RPM ставится с --nodeps, зависимости сами не подтянутся
++  for p in python3 openldap krb5-libs cyrus-sasl-plain xmlsec1 xmlsec1-openssl; do
++    if rpm -q --whatprovides "$p" >/dev/null 2>&1; then ok "пакет $p"; else bad "нет пакета $p"; fi
++  done
++  if [ "$kyuubi" = 1 ]; then
++    if command -v java >/dev/null; then ok "java"; else bad "нет java, SQL-редактор Kyuubi работать не будет"; fi
++  fi
++  command -v curl >/dev/null || bad "нет curl"
++}
++
++secrets() {
++  local v f
++  . "$1" || { bad "не читается $1"; return; }
++  for v in DB_HOSTS DB_PORT DB_NAME DB_USER DB_SSLMODE LDAP_URL LDAP_BASE_DN LDAP_USER_PATTERN LDAP_BIND_DN \
++           LDAP_LOGIN_GROUP HUE_ADMINS S3G_ENDPOINT REALM S3_BYPASS_HUE_PERMISSION ${KYUUBI_URL:+HUE_PRINCIPAL}; do
++    [ -n "${!v:-}" ] || bad "$v пустой"
++  done
++  for v in DB_PASSWORD_FILE DB_SSLROOTCERT SERVER_CERT SERVER_KEY LDAP_CA_FILE LDAP_BIND_PASSWORD_FILE ${KYUUBI_URL:+HUE_KEYTAB}; do
++    f=${!v:-}
++    if [ -z "$f" ]; then bad "$v пустой"
++    elif [ ! -r "$f" ]; then bad "$v: $f нет или не читается"
++    elif [ ! -s "$f" ]; then bad "$v: $f пустой файл"
++    else ok "$v: $f"; fi
++  done
++  if command -v openssl >/dev/null && [ -s "${SERVER_CERT:-}" ] && [ -s "${SERVER_KEY:-}" ]; then
++    if openssl x509 -noout -checkend 86400 -in "$SERVER_CERT" >/dev/null 2>&1; then ok "срок сертификата"; else bad "сертификат истёк, истекает за сутки или не читается"; fi
++    v=$(openssl x509 -noout -pubkey -in "$SERVER_CERT" 2>/dev/null); f=$(openssl pkey -pubout -in "$SERVER_KEY" 2>/dev/null </dev/null)
++    if [ -n "$v" ] && [ "$v" = "$f" ]; then ok "ключ подходит к сертификату"; else bad "ключ не подходит к сертификату"; fi
++  fi
++}
++
++stop() {
++  [ -e "$HOME/.config/systemd/user/hue.service" ] || { ok "сервиса hue ещё нет"; return; }
++  if systemctl --user stop hue; then ok "Hue остановлен"; else bad "Hue не остановился"; fi
++}
++
++alive() {
++  [ "$(systemctl --user is-active hue 2>/dev/null)" = active ] &&
++    [ "$(curl -sk --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$URL")" = 200 ]
++}
++
++status() {
++  local i n
++  for ((i = 0; i < ${WAIT_TRIES:-36}; i++)); do
++    if alive; then
++      # не перезапускается ли по кругу
++      n=$(systemctl --user show -p NRestarts hue); sleep "${WAIT_SLEEP:-15}"
++      if alive && [ "$n" = "$(systemctl --user show -p NRestarts hue)" ]; then ok "Hue отвечает: $URL"; return; fi
++    fi
++    sleep 5
++  done
++  bad "Hue не отвечает: $URL"
++  systemctl --user status hue --no-pager -n 0
++  journalctl --user -u hue --no-pager -n 40 2>/dev/null
++  echo "Логи Hue: /opt/hue/logs"
++}
++
++cmd=${1:-}
++case $cmd in
++  precheck|secrets|stop|status) shift; "$cmd" "$@" ;;
++  *) echo "неизвестная команда '$cmd'" >&2; exit 2 ;;
++esac
++exit "$ERR"
+diff --git a/scripts/hue/setup-hue-vm.sh b/scripts/hue/setup-hue-vm.sh
+new file mode 100755
+index 0000000..d0a1197
+--- /dev/null
++++ b/scripts/hue/setup-hue-vm.sh
+@@ -0,0 +1,134 @@
++#!/bin/bash
++# Configures Hue and starts it as a user service. Run as the Hue OS account, no sudo:  ./setup-hue-vm.sh [hue-vm.conf]
++# Done beforehand by root: the RPM installed, /opt/hue/{config,data,logs} given to the account (again after every RPM
++# upgrade), loginctl enable-linger <account>. Never reads secrets: Hue reads the SecMan files itself at start.
++set -euo pipefail
++die() { echo "$*" >&2; exit 1; }
++CONF=${1:-$(dirname "$0")/hue-vm.conf}; . "$(dirname "$CONF")/${CONF##*/}"; cd /
++[ "$(id -u)" = "$(id -u "${RUN_AS:-}" 2>/dev/null)" ] || die "run as the Hue account ${RUN_AS:-<RUN_AS>}"
++for v in DB_HOSTS DB_PORT DB_NAME DB_USER DB_SSLMODE DB_PASSWORD_FILE SERVER_CERT SERVER_KEY LDAP_URL LDAP_CA_FILE LDAP_BASE_DN \
++         LDAP_USER_PATTERN LDAP_BIND_DN LDAP_BIND_PASSWORD_FILE LDAP_LOGIN_GROUP HUE_ADMINS S3G_ENDPOINT REALM S3_BYPASS_HUE_PERMISSION \
++         $([ -z "${KYUUBI_URL:-}" ] || echo HUE_PRINCIPAL HUE_KEYTAB); do
++  [ -n "${!v:-}" ] || die "$v is empty"
++done
++
++APP=/opt/hue; CFG=$APP/config; GROUP=$(id -gn); umask 027
++[ -O "$CFG" ] && [ -O "$CFG/hue.ini" ] && [ -O "$APP/data" ] && [ -O "$APP/logs" ] \
++  || die "$CFG, $APP/data and $APP/logs must belong to $RUN_AS: as root, chown -R $RUN_AS: $CFG $APP/data $APP/logs"
++XDG_RUNTIME_DIR=/run/user/$(id -u); export XDG_RUNTIME_DIR
++# without linger systemd stops the user services, Hue included, when the last session of the account ends
++[ -e "/var/lib/systemd/linger/$RUN_AS" ] || die "linger is off for $RUN_AS, Hue would stop at logout: as root, loginctl enable-linger $RUN_AS"
++[ -d "$XDG_RUNTIME_DIR" ] || die "no user service manager for $RUN_AS: as root, loginctl enable-linger $RUN_AS"
++case $DB_SSLMODE in verify-*) DB_SSL=",\"sslrootcert\":\"${DB_SSLROOTCERT:-/etc/pki/tls/certs/ca-bundle.crt}\"";; *) DB_SSL=;; esac
++if [ -n "${KYUUBI_URL:-}" ]; then
++  # the driver shipped in the RPM, unless the conf names another one
++  KYUUBI_JDBC_JAR=${KYUUBI_JDBC_JAR:-$APP/bin/lib/kyuubi-hive-jdbc-shaded.jar}
++  # the jar runs in the JVM that holds the Hue keytab
++  [ -n "$(find "$KYUUBI_JDBC_JAR" -maxdepth 0 -type f -user root ! -perm /022 2>/dev/null)" ] \
++    || die "$KYUUBI_JDBC_JAR: missing, not owned by root or writable by others"
++  KU=${KYUUBI_URL%%[?#]*}; KT=${KYUUBI_URL#"$KU"}
++fi
++
++echo "### configuration"
++# Hue reads every *.ini in the config directory in name order: site.ini overrides the packaged hue.ini
++cat > "$CFG/site.ini" <<EOF
++[desktop]
++  server_user=$RUN_AS
++  server_group=$GROUP
++  ssl_certificate=$SERVER_CERT
++  ssl_private_key=$SERVER_KEY
++  [[auth]]
++    # logout, and so revocation of the user's S3 secret, after 15 minutes without activity
++    idle_session_timeout=900
++  [[database]]
++    host="$DB_HOSTS"
++    port=$DB_PORT
++    name=$DB_NAME
++    user="$DB_USER"
++    password_script="cat $DB_PASSWORD_FILE"
++    options='{"options":"-c search_path=hue","target_session_attrs":"read-write","connect_timeout":10,"sslmode":"$DB_SSLMODE"$DB_SSL}'
++  [[ldap]]
++    ldap_url="$LDAP_URL"
++    ldap_cert=$LDAP_CA_FILE
++    ldap_username_pattern="$LDAP_USER_PATTERN"
++    base_dn="$LDAP_BASE_DN"
++    bind_dn="$LDAP_BIND_DN"
++    bind_password_script="cat $LDAP_BIND_PASSWORD_FILE"
++    login_groups="$LDAP_LOGIN_GROUP"
++[aws]
++  [[aws_accounts]]
++    [[[default]]]
++      host=$(echo "$S3G_ENDPOINT" | sed -E 's|^https://([^/:]+).*|\1|')
++EOF
++if [ -n "${KYUUBI_URL:-}" ]; then cat >> "$CFG/site.ini" <<EOF
++[notebook]
++  dbproxy_extra_classpath=$KYUUBI_JDBC_JAR
++  [[interpreters]]
++    [[[kyuubi]]]
++      name=Kyuubi
++      interface=jdbc
++      options='{"url":"$KU;kyuubiClientPrincipal=$HUE_PRINCIPAL;kyuubiClientKeytab=$HUE_KEYTAB$KT","driver":"org.apache.kyuubi.jdbc.KyuubiHiveDriver","user":"hue","password":"","impersonation_property":"hive.server2.proxy.user"}'
++EOF
++fi
++
++cat > "$CFG/hue.env" <<EOF
++OZONE_S3G_ENDPOINT=$S3G_ENDPOINT
++KERBEROS_REALM=$REALM
++OZONE_S3G_CA_FILE=/etc/pki/tls/certs/ca-bundle.crt
++OZONE_S3G_CLIENT_CERT=$SERVER_CERT
++OZONE_S3G_CLIENT_KEY=$SERVER_KEY
++KRB5_CONFIG=/etc/krb5.conf
++OZONE_S3_BYPASS_HUE_PERMISSION=$S3_BYPASS_HUE_PERMISSION
++EOF
++
++echo "### database"
++out=$("$APP/bin/hue.sh" migrate --noinput 2>&1) || die "$out"
++# Hue makes the first LDAP user who ever logs in an administrator: create the administrators beforehand.
++# Every LDAP user lands in the Hue group "default", which Hue never gives filebrowser.s3_access: without it only
++# the administrators see S3. Grant it, so everyone who may log in sees the buckets Ranger allows them.
++out=$(HUE_ADMINS="$HUE_ADMINS" "$APP/bin/hue.sh" shell -c '
++import os
++from useradmin.models import User, UserProfile, get_profile, GroupPermission, HuePermission, get_default_user_group
++admins = os.environ["HUE_ADMINS"].replace(",", " ").lower().split()
++for name in admins:
++    user, created = User.objects.get_or_create(username=name)
++    if created:
++        user.set_unusable_password()
++    user.is_superuser = user.is_active = True
++    user.save()
++    profile = get_profile(user)
++    profile.creation_method = UserProfile.CreationMethod.EXTERNAL.name
++    profile.save()
++User.objects.filter(is_superuser=True).exclude(username__in=admins).update(is_superuser=False)
++group = get_default_user_group()
++GroupPermission.objects.get_or_create(group=group, hue_permission=HuePermission.objects.get(app="filebrowser", action="s3_access"))
++print("Hue administrators: " + " ".join(admins))
++print("S3 browser for the Hue group " + group.name)' 2>&1) || die "$out"
++echo "$out" | grep -E "^(Hue administrators|S3 browser)" || die "$out"
++[ "$(echo "$out" | grep -cE "^(Hue administrators|S3 browser)")" = 2 ] || die "$out"
++
++echo "### service"
++UNIT=$(getent passwd "$RUN_AS" | cut -d: -f6)/.config/systemd/user
++mkdir -p "$UNIT"
++cat > "$UNIT/hue.service" <<EOF
++[Unit]
++Description=Hue
++
++[Service]
++Environment=DESKTOP_LOG_DIR=$APP/logs
++ExecStartPre=$APP/bin/hue.sh migrate --noinput
++ExecStart=$APP/bin/hue.sh runcpserver
++# quick gunicorn shutdown, so the S3 key broker revokes the issued secrets in time
++KillSignal=SIGINT
++TimeoutStopSec=60
++# also restart a clean exit: after a reboot Hue may start before SecMan delivers the secrets and exits with 0
++Restart=always
++RestartSec=10
++UMask=0027
++NoNewPrivileges=yes
++
++[Install]
++WantedBy=default.target
++EOF
++systemctl --user daemon-reload; systemctl --user enable hue; systemctl --user restart hue
++echo "Hue started: systemctl --user status hue, logs in $APP/logs"
